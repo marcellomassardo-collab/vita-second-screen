@@ -18,8 +18,11 @@
 #define CHUNK (64 * 1024) // the largest read of the kernel module (VITACOMPANION_USB_MAX_TRANSFER)
 #define FRAME_MAX (2 * 1024 * 1024)
 #define MAGIC_FRAME 0x31435356u // "VSC1": PC -> Vita, a picture
+#define MAGIC_STRIPS 0x32435356u // "VSC2": the same in horizontal strips, each its own JPEG (decoded on several cores)
+#define STRIPS_MAX 4
 #define MAGIC_INPUT 0x31545356u // "VST1": Vita -> PC, touch and buttons
 
+// VSC2: the `size` bytes are u32 count, count x u32 length, then the strips' JPEGs one after the other, top to bottom
 // PC -> Vita: this header, then `size` bytes of JPEG (and one byte more when the total would be a multiple of 512, so
 // every picture ends with a short USB packet and a read never runs into the next one)
 typedef struct {
@@ -41,6 +44,16 @@ static int cur;
 static volatile int run = 1;
 static volatile unsigned frames_shown;
 
+// three picture buffers: the main thread reads into one, the decoder works on another, and a whole picture that
+// comes while the decoder is busy waits in the third (a newer one takes its place)
+static uint8_t frame[3][FRAME_MAX];
+// the strips are decoded here, in memory with the CPU's cache, then copied to the screen in one go (decoding straight
+// into video memory, written without cache, was slow)
+static uint32_t work[W * H];
+static SceUID sema_full, hand_lock;
+static int decoding = -1, pending = -1; // (under hand_lock)
+static tjhandle tj;
+
 static void show(int i)
 {
 	SceDisplayFrameBuf f = { sizeof(f), fb[i], W, SCE_DISPLAY_PIXELFORMAT_A8B8G8R8, W, H };
@@ -59,6 +72,103 @@ static void idle_picture(unsigned t)
 			p[y * W + x] = 0xffffaa5a;
 	cur ^= 1;
 	show(cur);
+}
+
+// one worker a core: decodes its strip of the picture handed over
+typedef struct {
+	SceUID go;
+	tjhandle tj;
+	const uint8_t *jpeg;
+	unsigned len;
+	uint32_t *dst;
+	int w, h, ok;
+} Strip;
+static Strip strips[STRIPS_MAX];
+static SceUID sema_done;
+
+static int strip_thread(SceSize args, void *argp)
+{
+	Strip *st = *(Strip **)argp;
+	(void)args;
+	while (run) {
+		SceUInt timeout = 200 * 1000;
+		if (sceKernelWaitSema(st->go, 1, &timeout) < 0)
+			continue;
+		st->ok = tjDecompress2(st->tj, st->jpeg, st->len, (unsigned char *)st->dst, st->w, W * 4, st->h, TJPF_RGBX,
+		                       TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE) == 0;
+		sceKernelSignalSema(sema_done, 1);
+	}
+	return 0;
+}
+
+static int decode_thread(SceSize args, void *argp)
+{
+	(void)args; (void)argp;
+	while (run) {
+		SceUInt timeout = 200 * 1000;
+		if (sceKernelWaitSema(sema_full, 1, &timeout) < 0)
+			continue;
+	next:;
+		const uint8_t *buf = frame[decoding];
+		const FrameHead *h = (const FrameHead *)buf;
+		const int w = h->w > W ? W : h->w, hh = h->h > H ? H : h->h;
+		// the black edges around a smaller picture: cleared in both buffers when the size changes, not every time
+		static int last_w, last_h;
+		if (w != last_w || hh != last_h) {
+			memset(fb[0], 0, W * H * 4);
+			memset(fb[1], 0, W * H * 4);
+			last_w = w;
+			last_h = hh;
+		}
+		uint32_t *const shown_at = fb[cur ^ 1] + ((H - hh) / 2) * W + (W - w) / 2;
+		uint32_t *dst = work;
+		int ok = 0;
+		if (h->magic == MAGIC_FRAME)
+			ok = tjDecompress2(tj, buf + sizeof(FrameHead), h->size, (unsigned char *)dst, w, W * 4, hh, TJPF_RGBX,
+			                   TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE) == 0;
+		else {
+			const uint32_t *lens = (const uint32_t *)(buf + sizeof(FrameHead));
+			const unsigned n = lens[0];
+			if (n >= 1 && n <= STRIPS_MAX && 4 + 4 * n <= h->size) {
+				const uint8_t *jp = (const uint8_t *)(lens + 1 + n), *end = buf + sizeof(FrameHead) + h->size;
+				int y = 0, sent = 0;
+				for (unsigned i = 0; i < n; i++) {
+					int sw, sh, sub, cs;
+					if (jp + lens[1 + i] > end || tjDecompressHeader3(tj, jp, lens[1 + i], &sw, &sh, &sub, &cs) < 0 ||
+					    y + sh > hh)
+						break;
+					Strip *st = &strips[i];
+					st->jpeg = jp; st->len = lens[1 + i]; st->dst = dst + y * W; st->w = w; st->h = sh;
+					sceKernelSignalSema(st->go, 1);
+					sent++;
+					jp += lens[1 + i];
+					y += sh;
+				}
+				ok = sent > 0;
+				for (int i = 0; i < sent; i++) {
+					sceKernelWaitSema(sema_done, 1, NULL);
+					ok &= strips[i].ok;
+				}
+			}
+		}
+		if (ok) {
+			if (w == W)
+				memcpy(shown_at, work, (size_t)W * hh * 4);
+			else
+				for (int y = 0; y < hh; y++)
+					memcpy(shown_at + y * W, work + y * W, (size_t)w * 4);
+			cur ^= 1;
+			show(cur);
+			frames_shown++;
+		}
+		sceKernelLockMutex(hand_lock, 1, NULL);
+		decoding = pending;
+		pending = -1;
+		sceKernelUnlockMutex(hand_lock, 1);
+		if (decoding >= 0)
+			goto next;
+	}
+	return 0;
 }
 
 static int input_thread(SceSize args, void *argp)
@@ -100,12 +210,17 @@ int main(void)
 		return sceKernelExitProcess(0);
 	sceKernelGetMemBlockBase(mem, (void **)&fb[0]);
 	fb[1] = fb[0] + 512 * 1024; // (2 MB each)
-	static uint8_t frame[FRAME_MAX];
 
 	sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 	sceCtrlSetSamplingMode(SCE_CTRL_MODE_DIGITAL);
 	scePowerSetArmClockFrequency(444);
-	tjhandle tj = tjInitDecompress();
+	tj = tjInitDecompress();
+	sema_full = sceKernelCreateSema("vscr_full", 0, 0, 1, NULL);
+	hand_lock = sceKernelCreateMutex("vscr_hand", 0, 0, NULL);
+
+	// vitacompanion first answers the PC's launch request (taking the line before would leave the PC waiting)
+	idle_picture(0);
+	sceKernelDelayThread(1000 * 1000);
 
 	// borrow the line (vitacompanion's own thread waits a read of up to a second: the call waits for it)
 	while (run && vitaCompanionKernelUsbLend(1) < 0) {
@@ -115,13 +230,34 @@ int main(void)
 	SceUID th = sceKernelCreateThread("vscr_input", input_thread, 0x10000100, 0x4000, 0, 0, NULL);
 	if (th >= 0)
 		sceKernelStartThread(th, 0, NULL);
+	SceUID dth = sceKernelCreateThread("vscr_decode", decode_thread, 0x10000100, 0x10000, 0, SCE_KERNEL_CPU_MASK_USER_1, NULL);
+	if (dth >= 0)
+		sceKernelStartThread(dth, 0, NULL);
+	// the strip workers, one a core (the USB reads mostly wait in the kernel)
+	sema_done = sceKernelCreateSema("vscr_done", 0, 0, STRIPS_MAX, NULL);
+	SceUID sth[STRIPS_MAX];
+	static const int cores[STRIPS_MAX] = { SCE_KERNEL_CPU_MASK_USER_0, SCE_KERNEL_CPU_MASK_USER_1, SCE_KERNEL_CPU_MASK_USER_2,
+	                                       SCE_KERNEL_CPU_MASK_USER_0 };
+	for (int i = 0; i < STRIPS_MAX; i++) {
+		Strip *st = &strips[i];
+		st->go = sceKernelCreateSema("vscr_go", 0, 0, 1, NULL);
+		st->tj = tjInitDecompress();
+		sth[i] = sceKernelCreateThread("vscr_strip", strip_thread, 0x10000100, 0x10000, 0, cores[i], NULL);
+		if (sth[i] >= 0)
+			sceKernelStartThread(sth[i], sizeof(st), &st);
+	}
 
-	unsigned have = 0, t = 0, waited = 0;
+	// the app lives while the PC sends: it closes (and gives the line back) after 5 s without data, 30 s at the start
+	SceUInt64 last_data = sceKernelGetProcessTimeWide();
+	unsigned have = 0, t = 0, waited = 0, fill = 0;
 	while (run) {
 		sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
+		if (sceKernelGetProcessTimeWide() - last_data > (frames_shown ? 5 : 30) * 1000000ull)
+			break;
+		uint8_t *const cur_frame = frame[fill];
 		unsigned want = have < sizeof(FrameHead) ? CHUNK : 0;
 		if (have >= sizeof(FrameHead)) {
-			const FrameHead *h = (const FrameHead *)frame;
+			const FrameHead *h = (const FrameHead *)cur_frame;
 			unsigned need = sizeof(FrameHead) + h->size;
 			want = need > have ? need - have : 0;
 			if (want > CHUNK)
@@ -130,7 +266,7 @@ int main(void)
 		if (want) {
 			if (have + want > FRAME_MAX)
 				want = FRAME_MAX - have;
-			int r = vitaCompanionKernelUsbRead(frame + have, CHUNK <= FRAME_MAX - have ? CHUNK : want, 20 * 1000);
+			int r = vitaCompanionKernelUsbRead(cur_frame + have, CHUNK <= FRAME_MAX - have ? CHUNK : want, 20 * 1000);
 			if (r <= 0) {
 				if (++waited > 50 && !frames_shown) { // (a second with nothing: the waiting picture)
 					waited = 0;
@@ -141,10 +277,12 @@ int main(void)
 				continue;
 			}
 			waited = 0;
-			if (have == 0 && (r < (int)sizeof(FrameHead) || ((FrameHead *)frame)->magic != MAGIC_FRAME))
+			last_data = sceKernelGetProcessTimeWide();
+			if (have == 0 && (r < (int)sizeof(FrameHead) ||
+			                  (((FrameHead *)cur_frame)->magic != MAGIC_FRAME && ((FrameHead *)cur_frame)->magic != MAGIC_STRIPS)))
 				continue; // (not the start of a picture: dropped, the next short packet ends it)
 			have += (unsigned)r;
-			const FrameHead *h = (const FrameHead *)frame;
+			const FrameHead *h = (const FrameHead *)cur_frame;
 			if (h->size > FRAME_MAX - sizeof(FrameHead)) {
 				have = 0;
 				continue;
@@ -152,23 +290,26 @@ int main(void)
 			if (have < sizeof(FrameHead) + h->size)
 				continue;
 		}
-		const FrameHead *h = (const FrameHead *)frame;
-		const int w = h->w > W ? W : h->w, hh = h->h > H ? H : h->h;
-		uint32_t *dst = fb[cur ^ 1];
-		if (w != W || hh != H)
-			memset(dst, 0, W * H * 4);
-		dst += ((H - hh) / 2) * W + (W - w) / 2;
-		if (tjDecompress2(tj, frame + sizeof(FrameHead), h->size, (unsigned char *)dst, w, W * 4, hh, TJPF_RGBX,
-		                  TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE) == 0) {
-			cur ^= 1;
-			show(cur);
-			frames_shown++;
-		}
+		// a whole picture: to the decoder when it is free, otherwise it waits its turn (in place of an older one waiting)
+		sceKernelLockMutex(hand_lock, 1, NULL);
+		if (decoding < 0) {
+			decoding = (int)fill;
+			sceKernelSignalSema(sema_full, 1);
+		} else
+			pending = (int)fill;
+		for (fill = 0; (int)fill == decoding || (int)fill == pending; fill++)
+			;
+		sceKernelUnlockMutex(hand_lock, 1);
 		have = 0;
 	}
 	run = 0;
 	if (th >= 0)
 		sceKernelWaitThreadEnd(th, NULL, NULL);
+	if (dth >= 0)
+		sceKernelWaitThreadEnd(dth, NULL, NULL);
+	for (int i = 0; i < STRIPS_MAX; i++)
+		if (sth[i] >= 0)
+			sceKernelWaitThreadEnd(sth[i], NULL, NULL);
 	vitaCompanionKernelUsbLend(0);
 	tjDestroy(tj);
 	return sceKernelExitProcess(0);
