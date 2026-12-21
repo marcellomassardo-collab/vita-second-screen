@@ -220,7 +220,7 @@ int main(void)
 
 	// vitacompanion first answers the PC's launch request (taking the line before would leave the PC waiting)
 	idle_picture(0);
-	sceKernelDelayThread(1000 * 1000);
+	sceKernelDelayThread(3000 * 1000);
 
 	// borrow the line (vitacompanion's own thread waits a read of up to a second: the call waits for it)
 	while (run && vitaCompanionKernelUsbLend(1) < 0) {
@@ -247,12 +247,12 @@ int main(void)
 			sceKernelStartThread(sth[i], sizeof(st), &st);
 	}
 
-	// the app lives while the PC sends: it closes (and gives the line back) after 5 s without data, 30 s at the start
+	// the app lives while the PC sends: it closes (and gives the line back) after 5 s without data, 45 s at the start
 	SceUInt64 last_data = sceKernelGetProcessTimeWide();
 	unsigned have = 0, t = 0, waited = 0, fill = 0;
 	while (run) {
 		sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
-		if (sceKernelGetProcessTimeWide() - last_data > (frames_shown ? 5 : 30) * 1000000ull)
+		if (sceKernelGetProcessTimeWide() - last_data > (frames_shown ? 5 : 45) * 1000000ull)
 			break;
 		uint8_t *const cur_frame = frame[fill];
 		unsigned want = have < sizeof(FrameHead) ? CHUNK : 0;
