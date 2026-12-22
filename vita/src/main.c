@@ -85,12 +85,13 @@ typedef struct {
 } Strip;
 static Strip strips[STRIPS_MAX];
 static SceUID sema_done;
+static volatile int strips_run = 1; // (the workers end after the decoder, which may still be waiting for them)
 
 static int strip_thread(SceSize args, void *argp)
 {
 	Strip *st = *(Strip **)argp;
 	(void)args;
-	while (run) {
+	while (strips_run) {
 		SceUInt timeout = 200 * 1000;
 		if (sceKernelWaitSema(st->go, 1, &timeout) < 0)
 			continue;
@@ -134,7 +135,7 @@ static int decode_thread(SceSize args, void *argp)
 				int y = 0, sent = 0;
 				for (unsigned i = 0; i < n; i++) {
 					int sw, sh, sub, cs;
-					if (jp + lens[1 + i] > end || tjDecompressHeader3(tj, jp, lens[1 + i], &sw, &sh, &sub, &cs) < 0 ||
+					if (lens[1 + i] > (size_t)(end - jp) || tjDecompressHeader3(tj, jp, lens[1 + i], &sw, &sh, &sub, &cs) < 0 ||
 					    y + sh > hh)
 						break;
 					Strip *st = &strips[i];
@@ -165,7 +166,7 @@ static int decode_thread(SceSize args, void *argp)
 		decoding = pending;
 		pending = -1;
 		sceKernelUnlockMutex(hand_lock, 1);
-		if (decoding >= 0)
+		if (decoding >= 0 && run)
 			goto next;
 	}
 	return 0;
@@ -307,6 +308,7 @@ int main(void)
 		sceKernelWaitThreadEnd(th, NULL, NULL);
 	if (dth >= 0)
 		sceKernelWaitThreadEnd(dth, NULL, NULL);
+	strips_run = 0;
 	for (int i = 0; i < STRIPS_MAX; i++)
 		if (sth[i] >= 0)
 			sceKernelWaitThreadEnd(sth[i], NULL, NULL);
