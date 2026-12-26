@@ -35,3 +35,7 @@ The app: [VitaSDK](https://vitasdk.org), and vitacompanion's build for its kerne
     ninja -C vita/b
 
 The PC side and the installer: see vita-pc's `CMakeLists.txt` (target `SecondScreenSetup`).
+
+---
+
+With the help of [Claude Code](https://claude.com/claude-code) (Claude Opus) :)
