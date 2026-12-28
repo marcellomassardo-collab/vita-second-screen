@@ -172,6 +172,28 @@ static int decode_thread(SceSize args, void *argp)
 	return 0;
 }
 
+// vitacompanion darkens the panel after 10 minutes without a button or a touch: here somebody may only be watching. While
+// the pictures change it is told so; a still one goes dark all the same (the OLED), and is lit when it moves again.
+// Two changes within 30 seconds, because the clock of the PC alone, one a minute, is nobody watching.
+static void keep_lit(const FrameHead *h)
+{
+	static uint32_t before;
+	static SceUInt64 changed, told;
+	const uint8_t *p = (const uint8_t *)(h + 1);
+	uint32_t sum = 2166136261u;
+	for (unsigned i = 0; i < h->size; i++)
+		sum = (sum ^ p[i]) * 16777619u;
+	if (sum == before)
+		return;
+	before = sum;
+	const SceUInt64 now = sceKernelGetProcessTimeWide();
+	if (changed && now - changed < 30 * 1000000ull && (!told || now - told > 5 * 1000000ull)) {
+		told = now;
+		vitaCompanionKernelSetPanel(1);
+	}
+	changed = now;
+}
+
 static int input_thread(SceSize args, void *argp)
 {
 	(void)args; (void)argp;
@@ -291,6 +313,7 @@ int main(void)
 			if (have < sizeof(FrameHead) + h->size)
 				continue;
 		}
+		keep_lit((const FrameHead *)cur_frame);
 		// a whole picture: to the decoder when it is free, otherwise it waits its turn (in place of an older one waiting)
 		sceKernelLockMutex(hand_lock, 1, NULL);
 		if (decoding < 0) {

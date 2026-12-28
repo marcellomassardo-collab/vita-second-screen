@@ -7,7 +7,7 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME "Second Screen")
 set(VITA_TITLEID "VSCR00001")
-set(VITA_VERSION "01.00")
+set(VITA_VERSION "01.01")
 # the kernel module of vitacompanion (fork with vitaCompanionKernelUsbLend): its stubs, weak (the app starts without it)
 set(VC_BUILD "" CACHE PATH "vitacompanion build folder (libvitacompanion_kernel_stub_weak.a)")
 set(VC_INCLUDE "" CACHE PATH "vitacompanion include folder")

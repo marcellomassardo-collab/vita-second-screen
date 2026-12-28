@@ -24,6 +24,8 @@ the app and the new vitacompanion (the old plugins kept as `.bak_secondscreen`),
 
 Start menu > **Vita Second Screen**: the app opens on the Vita by itself and shows the virtual monitor. The same entry
 again stops it (or START+SELECT on the Vita); the app closes 5 seconds after the PC stops sending.
+The Vita's screen stays lit while the picture changes; a still one goes dark after 10 minutes, to spare the OLED, and is
+lit again when something moves.
 On the Vita: touch = left button, Cross = left click, R = right click, up/down = wheel.
 A Vita viewer on the PC keeps the USB port to itself: close it first.
 
@@ -38,4 +40,4 @@ The PC side and the installer: see vita-pc's `CMakeLists.txt` (target `SecondScr
 
 ---
 
-With the help of [Claude Code](https://claude.com/claude-code) (Claude Opus) :)
+With the help of [Claude Code](https://claude.com/claude-code) :)
